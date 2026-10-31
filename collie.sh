@@ -199,7 +199,13 @@ up() {
     sleep 1
   done
   if [ "$backend" != Running ]; then
-    local url; url=$(ts_field "d.get('AuthURL') or ''")
+    # the AuthURL appears a few seconds after BackendState flips to NeedsLogin
+    local url=""
+    for _ in $(seq 1 20); do
+      url=$(ts_field "d.get('AuthURL') or ''")
+      [ -n "$url" ] && break
+      sleep 1
+    done
     [ -n "$url" ] || url=$("${COMPOSE[@]}" logs --no-color ts-collie 2>/dev/null | grep -oE 'https://[^ ]+/register/[A-Za-z0-9_-]+' | tail -1 || true)
     echo
     say "LOGIN NEEDED — open this URL (Google OIDC, the operator account) to register '$name' as tag:svc:"
