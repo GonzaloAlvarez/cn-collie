@@ -176,11 +176,12 @@ services:
           curl -sf -X PUT "$$CONSUL_ADDR/v1/agent/service/register" \
                -H "Content-Type: application/json" -d "$$PAYLOAD" >/dev/null \
             && echo "registered $$NAME ($$INSTANCE.$$LAB_DOMAIN -> $$TAILNET_HOST:8787)" \
-            || echo "FAILED to register $$NAME" >&2
+            || { echo "FAILED to register $$NAME (node not on the tailnet yet?)" >&2; return 1; }
         }
+        # Re-register every 60 s; after a failure retry every 10 s so the route appears
+        # within seconds of the interactive login instead of up to a minute later.
         while true; do
-          register
-          sleep 60
+          if register; then sleep 60; else sleep 10; fi
         done
     depends_on:
       ts-collie:
