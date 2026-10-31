@@ -1,0 +1,259 @@
+# cn-collie — Collie (https://colliepwa.dev), the phone client for Herdr, running on an
+# operator Mac as a tailnet-only service: https://<INSTANCE>.lab.gn.al through the VPS
+# traefik-lab (Consul registration). No LAN side, no published ports.
+#
+# Why this shape (the README has the runbook):
+#   * Collie dials Herdr ONLY over a Unix socket, and Docker Desktop (4.80) cannot share a
+#     macOS Unix socket with a container. collie.sh runs relay/herdr-relay.py on the Mac
+#     (127.0.0.1:${RELAY_PORT} -> ~/.config/herdr/herdr.sock) and `herdr-relay` below turns
+#     that TCP port back into /run/herdr/herdr.sock on a volume Collie mounts.
+#   * The Mac never joins the tailnet (cn-socksnode posture): ts-collie is the identity.
+#     No TS_AUTHKEY -> containerboot prints the Headscale login URL; --advertise-tags=tag:svc
+#     makes the node tagged at login so traefik-lab (ACL tag:infra -> tag:svc:*) may reach it.
+#   * Collie binds 0.0.0.0 inside the sidecar netns because traefik-lab connects to the
+#     tailnet IP; the netns publishes nothing to the Mac, so the tailnet is the only way in.
+services:
+  # ── Tailscale sidecar: owns the netns shared by collie + consul-register ──
+  ts-collie:
+    image: tailscale/tailscale:latest
+    hostname: ${INSTANCE}
+    cap_add: [NET_ADMIN, SYS_MODULE]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ts_state:/var/lib/tailscale
+    environment:
+      - TS_INSTANCE=${INSTANCE}
+      - TS_LOGIN_SERVER=https://${HEADSCALE_DOMAIN}
+      # Empty -> interactive login (URL in `docker compose logs ts-collie` and in
+      # `./collie.sh --status`). A tagged preauth key skips the browser step.
+      - TS_AUTHKEY=${COLLIE_AUTHKEY:-}
+    # Not containerboot: it kills `tailscale up` after 60 s when nobody completes the login,
+    # exits, and every restart mints a new node key and a new URL while the netns vanishes
+    # from under collie/consul-register (seen 2026-10-31, RestartCount=5). An interactive
+    # login needs a sidecar that WAITS: tailscaled runs in the background and `tailscale up`
+    # blocks until the node is authenticated (--timeout=0). The URL stays valid for
+    # Headscale's registration-cache window and is refreshed in place; once authenticated the
+    # state volume makes later `up` calls a no-op. Tags are requested at login (tag:svc).
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        mkdir -p /var/run/tailscale
+        tailscaled --statedir=/var/lib/tailscale --state=/var/lib/tailscale/tailscaled.state \
+                   --socket=/var/run/tailscale/tailscaled.sock --tun=tailscale0 &
+        TAILSCALED=$$!
+        trap 'kill $$TAILSCALED 2>/dev/null' TERM INT
+        until [ -S /var/run/tailscale/tailscaled.sock ]; do sleep 0.5; done
+        tailscale up --login-server="$$TS_LOGIN_SERVER" --hostname="$$TS_INSTANCE" \
+                     --advertise-tags=tag:svc --accept-dns=true --timeout=0 \
+                     $${TS_AUTHKEY:+--authkey="$$TS_AUTHKEY"}
+        echo "boot: tailscale up done — node $$TS_INSTANCE is on the tailnet"
+        wait $$TAILSCALED
+    healthcheck:
+      test: ["CMD-SHELL", "tailscale ip --4 >/dev/null 2>&1"]
+      interval: 10s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  # ── Herdr socket relay: TCP on the Mac -> Unix socket in the stack ──
+  # Lives on the project bridge, NOT in the sidecar netns: with TS_ACCEPT_DNS the netns
+  # resolves through MagicDNS and would not see host.docker.internal. Herdr RPC is one
+  # connection per request plus a long-lived events.subscribe stream, hence `fork`. The
+  # socket is created for uid 1000 (the `collie` user in the image), mode 0600.
+  herdr-relay:
+    image: alpine/socat:1.8.1.1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - herdr_sock:/run/herdr
+    command:
+      - UNIX-LISTEN:/run/herdr/herdr.sock,fork,unlink-early,user=1000,group=1000,mode=600
+      - TCP:host.docker.internal:${RELAY_PORT}
+    restart: unless-stopped
+
+  # ── Collie bridge: serves the PWA and mirrors Herdr ──
+  collie:
+    build:
+      context: .
+      args:
+        COLLIE_VERSION: ${COLLIE_VERSION}
+    image: cn-collie:${COLLIE_VERSION}
+    network_mode: "service:ts-collie"
+    # service_started, not service_healthy: the sidecar is unhealthy until the operator
+    # finishes the interactive login, and the dependents only need its netns to exist.
+    # Collie serves without a tailnet address; consul-register retries every 60 s.
+    depends_on:
+      ts-collie:
+        condition: service_started
+      herdr-relay:
+        condition: service_started
+    volumes:
+      - herdr_sock:/run/herdr
+      - collie_data:/var/lib/collie
+      # Same paths as on the Mac so Herdr's pane folders (~/dev) and the agent journals
+      # (~/.claude) resolve for the Files / Changes / history screens. Read-only; Collie
+      # already is remote shell access through Herdr, so this exposes nothing new.
+      # NEVER mount the whole home: Docker Desktop injects host file events for every
+      # bind-mounted tree into the VM, and ~/Library's Spotlight churn blocked that
+      # injector for 60 s and killed the VM twice on 2026-10-31 ("FATAL: running fs:
+      # injecting event blocked for 60s" in the VM init.log, oom_reaper right before).
+      - ${OPERATOR_HOME}/dev:${OPERATOR_HOME}/dev:ro
+      - ${OPERATOR_HOME}/.claude:${OPERATOR_HOME}/.claude:ro
+      - ${OPERATOR_HOME}/.codex:${OPERATOR_HOME}/.codex:ro
+    environment:
+      - COLLIE_MUX=herdr
+      - HERDR_SOCKET_PATH=/run/herdr/herdr.sock
+      # traefik-lab connects to the tailnet IP, so the bridge must accept non-loopback
+      # peers; nothing is published to the Mac, the tailnet ACL is the boundary.
+      - COLLIE_HOST=0.0.0.0
+      - COLLIE_ALLOW_NON_LOOPBACK_BIND=1
+      - COLLIE_PORT=8787
+      # The front door is traefik-lab, not `tailscale serve`.
+      - COLLIE_SKIP_SERVE=1
+      - COLLIE_SUPERVISOR=unsupervised
+      - COLLIE_PUBLIC_URL=https://${INSTANCE}.${LAB_DOMAIN}
+      # Host validation fails closed: the Host traefik forwards must be listed.
+      - COLLIE_PUBLIC_HOSTS=${INSTANCE}.${LAB_DOMAIN}
+      - COLLIE_ALLOWED_ORIGINS=https://${INSTANCE}.${LAB_DOMAIN}
+      # pairing registry, push subscriptions, local-secret / operator .env and TOMLs
+      - COLLIE_STATE_DIR=/var/lib/collie/state
+      - HERDR_PLUGIN_CONFIG_DIR=/var/lib/collie/config
+      - COLLIE_PLUGIN_ROOT=/opt/collie/current
+      - HOME=${OPERATOR_HOME}
+      - LANG=C.UTF-8
+      - TZ=${TIMEZONE}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  # ── Consul self-registration: makes <INSTANCE>.lab.gn.al routable via traefik-lab ──
+  # The `collie` tag is what the Glance "Herdr sessions" widget filters on; the check is
+  # HTTP so "passing" means the bridge answered, not just that a port is open.
+  consul-register:
+    image: curlimages/curl:8.8.0
+    network_mode: "service:ts-collie"
+    environment:
+      - CONSUL_ADDR=http://${INFRA_VPS_TAILNET_IP}:8500
+      - INSTANCE=${INSTANCE}
+      - TAILNET_HOST=${INSTANCE}.${TAILNET_DOMAIN}
+      - LAB_DOMAIN=${LAB_DOMAIN}
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        NAME="collie-$$INSTANCE"
+        register() {
+          PAYLOAD=$$(cat <<JSON
+        {
+          "Name": "$$NAME",
+          "ID": "$$NAME",
+          "Address": "$$TAILNET_HOST",
+          "Port": 8787,
+          "Tags": [
+            "collie",
+            "traefik.enable=true",
+            "traefik.http.routers.$$NAME.rule=Host(\`$$INSTANCE.$$LAB_DOMAIN\`)",
+            "traefik.http.routers.$$NAME.entrypoints=websecure",
+            "traefik.http.routers.$$NAME.tls=true",
+            "traefik.http.routers.$$NAME.tls.certresolver=dns"
+          ],
+          "Check": {
+            "HTTP": "http://$$TAILNET_HOST:8787/api/health",
+            "Interval": "15s",
+            "Timeout": "5s",
+            "DeregisterCriticalServiceAfter": "2m"
+          }
+        }
+        JSON
+          )
+          curl -sf -X PUT "$$CONSUL_ADDR/v1/agent/service/register" \
+               -H "Content-Type: application/json" -d "$$PAYLOAD" >/dev/null \
+            && echo "registered $$NAME ($$INSTANCE.$$LAB_DOMAIN -> $$TAILNET_HOST:8787)" \
+            || echo "FAILED to register $$NAME" >&2
+        }
+        while true; do
+          register
+          sleep 60
+        done
+    depends_on:
+      ts-collie:
+        condition: service_started
+    restart: unless-stopped
+
+  # ── ts-collie watchdog: force-recreate dependents on netns drift ──
+  # Same shape as cn-exercises's watchdog: compares each dependent's
+  # HostConfig.NetworkMode ("container:<id>") against ts-collie's current container
+  # ID; drift (or non-running status) must persist for 3 polls (~30s) before acting so
+  # it never races a legitimate compose-up. Matters here because a Docker Desktop
+  # restart brings the sidecar back under a new netns.
+  ts-collie-watchdog:
+    image: docker:cli
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${PWD}:${PWD}
+    working_dir: ${PWD}
+    command:
+      - /bin/sh
+      - -c
+      - |
+        until apk add --no-cache docker-cli-compose >/dev/null 2>&1; do echo "[watchdog] waiting for network to install docker-cli-compose"; sleep 5; done
+        DEPS="collie consul-register"
+        ACTION_THRESHOLD=3
+        ACTION_COUNT=0
+        echo "[watchdog] ready, polling dependents every 10s ($$DEPS), drift threshold $$ACTION_THRESHOLD polls"
+        while true; do
+          TS_ID=$$(docker inspect cn-collie-ts-collie-1 --format "{{.Id}}" 2>/dev/null || true)
+          if [ -n "$$TS_ID" ]; then
+            NEED_RECREATE=""
+            NEED_START=""
+            for dep in $$DEPS; do
+              INFO=$$(docker inspect cn-collie-$$dep-1 --format "{{.HostConfig.NetworkMode}} {{.State.Status}}" 2>/dev/null || true)
+              [ -n "$$INFO" ] || continue
+              DEP_NM=$$(echo "$$INFO" | awk "{print \$$1}")
+              DEP_STATUS=$$(echo "$$INFO" | awk "{print \$$2}")
+              DEP_TARGET=$${DEP_NM#container:}
+              if [ "$$DEP_TARGET" != "$$TS_ID" ]; then
+                NEED_RECREATE="$$NEED_RECREATE $$dep"
+              elif [ "$$DEP_STATUS" != "running" ]; then
+                NEED_START="$$NEED_START $$dep"
+              fi
+            done
+            if [ -n "$$NEED_RECREATE" ] || [ -n "$$NEED_START" ]; then
+              ACTION_COUNT=$$((ACTION_COUNT + 1))
+              if [ "$$ACTION_COUNT" -ge "$$ACTION_THRESHOLD" ]; then
+                if [ -n "$$NEED_RECREATE" ]; then
+                  echo "[watchdog] persistent drift on:$$NEED_RECREATE -- recreating"
+                  docker compose -p cn-collie up -d --force-recreate --no-deps $$NEED_RECREATE \
+                    && echo "[watchdog] recreate OK" || echo "[watchdog] recreate FAILED"
+                fi
+                if [ -n "$$NEED_START" ]; then
+                  echo "[watchdog] persistent stopped on:$$NEED_START -- starting"
+                  docker compose -p cn-collie start $$NEED_START \
+                    && echo "[watchdog] start OK" || echo "[watchdog] start FAILED"
+                fi
+                ACTION_COUNT=0
+              else
+                echo "[watchdog] action pending (drift:$$NEED_RECREATE start:$$NEED_START count=$$ACTION_COUNT/$$ACTION_THRESHOLD)"
+              fi
+            else
+              ACTION_COUNT=0
+            fi
+          fi
+          sleep 10
+        done
+    restart: unless-stopped
+
+volumes:
+  # Tailnet identity: losing it leaks a stale node in Headscale (delete it by hand).
+  ts_state:
+  # The relayed Herdr socket, shared by herdr-relay (creates) and collie (connects).
+  herdr_sock:
+  # Pairing registry, push subscriptions, VAPID keys: restore = pair the phone again.
+  collie_data:
