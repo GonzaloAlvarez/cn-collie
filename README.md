@@ -19,9 +19,9 @@ the credential. One command brings it up:
 | Line | Healthy looks like | If not |
 |---|---|---|
 | `relay` | `launchd running pid N; listening on 127.0.0.1:48787` and `herdr: socket reachable` | `.state/relay.log`; `herdr status` must say `status: running`; re-run `./collie.sh <instance>` to re-render the agent |
-| `containers` | five services `Up`, `collie` and `ts-collie` `(healthy)` | `docker compose -p cn-collie logs --tail=50 <svc>` |
+| `containers` | six services `Up`, `collie` and `ts-collie` `(healthy)` | `docker compose -p cn-collie logs --tail=50 <svc>` |
 | `tailnet` | `Running; node workherdr ip 100.64.0.x tags tag:svc` | `login needed → URL` means visit it; `tags NONE` means the tag was not granted at login — on the VPS `headscale nodes tag -i <id> -t tag:svc` |
-| `bridge` | `{"ok":true,"version":"1.25.3",…}` | Collie is not answering on `:8787`: `docker compose -p cn-collie logs collie` |
+| `bridge` | `{"ok":true,"version":"1.28.0…",…}` — the version the `updater` last installed (`./collie.sh --check` compares it with upstream) | Collie is not answering on `:8787`: `docker compose -p cn-collie logs collie` |
 | `consul` | `passing` | `not registered` → the sidecar cannot reach `100.64.0.1:8500` (untagged node); `critical` → Consul's HTTP check from the VPS fails (bridge down or node unreachable) |
 | `collie \|` rows | `✓ Collie is running`, `mux: herdr …` | the mux row tells you whether Herdr is reachable through the relay |
 
@@ -132,14 +132,40 @@ Prerequisites: Docker Desktop, Herdr running (`herdr status` → `status: runnin
 | Follow logs (login URL, bridge) | `./collie.sh --logs` |
 | Pair another phone | `./collie.sh --pair` |
 | Revoke a device | `docker compose -p cn-collie exec collie collie devices list` / `… devices revoke <id>` |
-| Upgrade Collie | bump `COLLIE_VERSION` in `.env` (check the GitHub release has `linux-arm64`), then `./collie.sh workherdr` — rebuilds the image and recreates `collie` |
+| Update Collie | **automatic**: the `updater` service checks once a day after `UPDATE_HOUR` (04:00 local; a Mac asleep then runs it at the first check after waking) and moves to the latest stable release. Now: `./collie.sh --update`. What is available: `./collie.sh --check` (exit 10 = newer stable). Watch it: `docker compose -p cn-collie logs -f updater` |
+| Pin or roll back Collie | `./collie.sh --update --to <version>` — the previous image is kept after every update, so the last version is an instant rollback |
 | Stop everything | `./collie.sh --down` — stops the containers and the relay; keeps `ts_state` (no new login) and `collie_data` (pairings) |
 | Forget the identity | `docker compose -p cn-collie down -v`, then delete the stale node on the VPS (`headscale nodes list` / `headscale nodes delete -i <id>`) |
 | After a Mac reboot | Docker Desktop restarts the containers (`unless-stopped`) and launchd restarts the relay; the watchdog recreates `collie`/`consul-register` if the sidecar came back under a new netns |
 | Mac asleep | the node drops off; Consul marks the check critical and deregisters it after two minutes, so the Glance list shrinks; on wake the loop re-registers within 60 s |
 
-The in-app **Update** banner does nothing useful here: the install is root-owned ("packaged"), so
-`collie update` refuses by design. Upgrade through `COLLIE_VERSION`.
+### Updates
+
+There is no Watchtower in this stack, for two reasons: the homelab runs one Watchtower per host and
+this Mac is not an infrastructure host, and — decisive — `cn-collie:<version>` is **built here** from
+the GitHub release tarball and never sits in a registry, so Watchtower would have nothing to compare.
+The in-app **Update** banner does nothing useful either: the install is root-owned ("packaged"), so
+`collie update` refuses by design.
+
+`updater/collie-update.sh` is the release tracker instead, run by the `updater` service (same mounts
+as the watchdog: the Docker socket and this directory at its real path) and by `./collie.sh --update`:
+
+1. reads the latest **stable** release from `api.github.com/repos/AltanS/collie/releases/latest`
+   (edge pre-releases never qualify) and checks it ships the `linux-arm64` tarball;
+2. builds `cn-collie:<new>` with `docker compose build --pull collie` while the old image keeps
+   serving — a failed build changes nothing;
+3. flips `COLLIE_VERSION` in `.env`, recreates **only** `collie` (`--no-deps`, the sidecar netns stays),
+   waits up to two minutes for the health check and for `/api/health` to report the new version;
+4. on failure flips `.env` back and recreates `collie` on the previous image (kept for exactly this;
+   older `cn-collie:*` images are pruned);
+5. then `docker compose pull`s the registry images (`tailscale/tailscale:latest`, socat, curl,
+   `docker:cli`) and `up -d`s them: compose recreates only what changed, and `collie` +
+   `consul-register` follow `ts-collie` when the sidecar image changed (the node identity lives in
+   `ts_state`, so no new login). The `updater` pulls its own image but does not recreate itself;
+   the next `./collie.sh workherdr` does.
+
+The phone PWA updates itself within a minute of the bridge moving (Collie's own mechanism). Collie ≥ 1.27
+sends a daily anonymous install ping by default; this stack sets `COLLIE_TELEMETRY=0`.
 
 ## State, backup, restore
 
@@ -166,6 +192,7 @@ Herdr's own state is Herdr's.
 | Kauket | Nothing secret unless `COLLIE_AUTHKEY` is used; like `cn-socksnode`, not Kauket-managed. |
 | Homepages | Glance **Herdr sessions** widget (`cn-root-docker/tailnet/glance/glance.yml`), dynamic over Consul; no dynacat row. |
 | Resiliency | No `resiliency.yml` — the host is a Mac, not an `amun-docker` host. `collie.sh` is the setup; the stack's own watchdog handles netns drift. |
+| Updates | No Watchtower (one per host, and a locally built image is invisible to it anyway): the stack's `updater` service tracks stable `AltanS/collie` releases and refreshes the registry images daily — see [Updates](#updates). |
 
 ## Troubleshooting
 
@@ -205,10 +232,11 @@ Herdr's own state is Herdr's.
 
 | Path | Purpose |
 |---|---|
-| `collie.sh` | operator entry point: bring-up, status, pair, logs, down |
-| `docker-compose.yml` | `ts-collie`, `herdr-relay`, `collie`, `consul-register`, `ts-collie-watchdog` (comments explain each choice) |
+| `collie.sh` | operator entry point: bring-up, status, pair, logs, check, update, down |
+| `docker-compose.yml` | `ts-collie`, `herdr-relay`, `collie`, `consul-register`, `ts-collie-watchdog`, `updater` (comments explain each choice) |
 | `Dockerfile` | `debian:bookworm-slim` + the pinned `AltanS/collie` release tarball for the build arch, sha256-verified, root-owned under `/opt/collie` |
 | `relay/herdr-relay.py` | Mac-side loopback TCP → Herdr Unix socket relay (stdlib, Python ≥ 3.9); `--check` probes the socket |
+| `updater/collie-update.sh` | release tracker: latest stable Collie → build → swap → verify → roll back; registry image refresh (POSIX sh, runs in the `updater` container and from `collie.sh`) |
 | `.env.example` | every variable with its reason; `.env` is written by `collie.sh` and gitignored |
 | `.state/` | relay log (gitignored) |
 

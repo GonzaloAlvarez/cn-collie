@@ -9,6 +9,9 @@
 #   ./collie.sh --status     relay, containers, tailnet node (name/ip/tags), bridge, Consul
 #   ./collie.sh --pair       print a pairing code (+ QR) for a phone
 #   ./collie.sh --logs       follow the sidecar + bridge logs (the login URL shows up here)
+#   ./collie.sh --check      running Collie vs the latest stable release (exit 10 = update available)
+#   ./collie.sh --update     update Collie + the stack's registry images now (the `updater`
+#                            service does the same once a day); --update --to <ver> pins/rolls back
 #   ./collie.sh --down       stop the stack and the relay; keeps the tailnet identity + pairings
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -20,7 +23,7 @@ PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 STATE_DIR="$HERE/.state"
 COMPOSE=(docker compose -p "$PROJECT")
 
-usage() { sed -n '2,12p' "$0" | sed -e 's/^# \{0,1\}//'; }
+usage() { sed -n '2,15p' "$0" | sed -e 's/^# \{0,1\}//'; }
 say()   { printf '[cn-collie] %s\n' "$*"; }
 die()   { printf '[cn-collie] %s\n' "$*" >&2; exit 1; }
 
@@ -238,6 +241,8 @@ case "${1:-}" in
   --status)    status ;;
   --pair)      shift; pair "$@" ;;
   --logs)      logs ;;
+  --check)     exec updater/collie-update.sh --check ;;
+  --update)    shift; exec updater/collie-update.sh --sidecars "$@" ;;
   --down)      down ;;
   -h|--help)   usage ;;
   --*)         echo "unknown flag: $1" >&2; usage >&2; exit 2 ;;

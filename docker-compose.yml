@@ -12,6 +12,8 @@
 #     makes the node tagged at login so traefik-lab (ACL tag:infra -> tag:svc:*) may reach it.
 #   * Collie binds 0.0.0.0 inside the sidecar netns because traefik-lab connects to the
 #     tailnet IP; the netns publishes nothing to the Mac, so the tailnet is the only way in.
+#   * No Watchtower: the Collie image is a local build. The `updater` service tracks the
+#     stable GitHub releases and refreshes the registry images instead (see its comment).
 services:
   # ── Tailscale sidecar: owns the netns shared by collie + consul-register ──
   ts-collie:
@@ -124,6 +126,9 @@ services:
       - HOME=${OPERATOR_HOME}
       - LANG=C.UTF-8
       - TZ=${TIMEZONE}
+      # Collie >= 1.27 sends a daily anonymous install ping unless told not to (its ADR
+      # 0129). This stack dials out for its own updates only.
+      - COLLIE_TELEMETRY=0
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/api/health"]
       interval: 30s
@@ -248,6 +253,43 @@ services:
             fi
           fi
           sleep 10
+        done
+    restart: unless-stopped
+
+  # ── updater: this Mac's stand-in for Watchtower ──
+  # Watchtower cannot update cn-collie:<version>: the image is built here from the GitHub
+  # release tarball and never sits in a registry. This sidecar runs
+  # updater/collie-update.sh once a day — the first check after UPDATE_HOUR local time, so
+  # a Mac that sleeps through the night catches up when it wakes: latest STABLE
+  # AltanS/collie release → build under the new tag while the old one serves → flip
+  # COLLIE_VERSION in .env → recreate only `collie` → verify /api/health → roll back to the
+  # previous image on failure. Then it pulls the stack's registry images (tailscale,
+  # socat, curl, docker:cli) and recreates what changed; compose brings the netns
+  # dependents along. Same mounts as the watchdog: the socket and the project at its real
+  # path, so compose finds .env and the Dockerfile. `./collie.sh --update` runs it now.
+  updater:
+    image: docker:cli
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${PWD}:${PWD}
+    working_dir: ${PWD}
+    environment:
+      - TZ=${TIMEZONE}
+      - UPDATE_HOUR=${UPDATE_HOUR:-4}
+    command:
+      - /bin/sh
+      - -c
+      - |
+        until apk add --no-cache curl tzdata >/dev/null 2>&1; do echo "[updater] waiting for network to install curl + tzdata"; sleep 15; done
+        echo "[updater] ready: one check per day after $${UPDATE_HOUR}:00 $${TZ}; ./collie.sh --update runs it now"
+        last=""
+        while true; do
+          today=$$(date +%Y-%m-%d); hour=$$(date +%H); hour=$${hour#0}
+          if [ "$$today" != "$$last" ] && [ "$${hour:-0}" -ge "$$UPDATE_HOUR" ]; then
+            last=$$today
+            ./updater/collie-update.sh --auto || echo "[updater] run failed (see above); next attempt tomorrow or ./collie.sh --update"
+          fi
+          sleep 300
         done
     restart: unless-stopped
 
