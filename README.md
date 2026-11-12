@@ -2,7 +2,8 @@
 
 [Collie](https://colliepwa.dev) — the phone PWA for [Herdr](https://herdr.dev) — running on an
 operator Mac as a **tailnet-only** Docker stack. `https://<instance>.lab.gn.al` (today:
-`https://workherdr.lab.gn.al`) reaches the Herdr session on this Mac from a phone on the tailnet;
+`https://workherdr.lab.gn.al` on the work Mac, `https://klausherdr.lab.gn.al` on klaus) reaches
+the Herdr session on that Mac from a phone on the tailnet;
 nothing exists on the LAN side, nothing is published on the Mac, and Collie's own device pairing is
 the credential. One command brings it up:
 
@@ -82,12 +83,16 @@ A pane whose folder lives elsewhere still works; only its Files/Changes screens 
 ## First install
 
 Prerequisites: Docker Desktop, Herdr running (`herdr status` → `status: running`), `python3`.
+A Mac without Docker gets it headlessly, no dialogs: `brew install --cask docker`, then
+`sudo /Applications/Docker.app/Contents/MacOS/install --accept-license --user=$USER` and
+`open -g -a Docker`; `docker version` answers within seconds (klaus, 2026-11-11, engine 29.9.3).
+A thoth-managed Mac already has this repo at `~/dev/cloudnet/cn-collie`.
 
 1. Clone and bring it up:
 
    ```sh
    git clone git@github.com:GonzaloAlvarez/cn-collie.git ~/dev/cn-collie
-   cd ~/dev/cn-collie && ./collie.sh workherdr
+   cd ~/dev/cn-collie && ./collie.sh workherdr      # instance name = tailnet node + lab subdomain
    ```
 
    This writes `.env` from `.env.example` (`INSTANCE`, `OPERATOR_HOME`, `HERDR_SOCKET_PATH`),
