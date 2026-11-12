@@ -203,6 +203,11 @@ Herdr's own state is Herdr's.
 
 - **The phone only ever shows the pair screen / `403 device not paired`.** Expected for any device you
   did not pair. `./collie.sh --pair`, enter the code on that device. Pairing codes are rate-limited.
+- **Sidecar loops on `requested tags [tag:svc] are invalid or not permitted` with `COLLIE_AUTHKEY` set.** A
+  tagged preauth key already carries the tag and Headscale 0.29 rejects a node that also asks for it; the
+  sidecar therefore passes `--advertise-tags` only on interactive logins. Mint keys with
+  `headscale preauthkeys create --user 2 --tags tag:svc --expiration 1h` and use them within the hour
+  (`authkey expired` otherwise); blank `COLLIE_AUTHKEY` afterwards, the identity lives in `ts_state`.
 - **`tags NONE` in `--status` (node registered but untagged).** Headscale did not grant `tag:svc` at
   login. On the VPS: `headscale nodes list` for the id, then `headscale nodes tag -i <id> -t tag:svc`.
   Until then `traefik-lab` and Consul cannot reach the node (`consul: not registered`).

@@ -47,9 +47,16 @@ services:
         TAILSCALED=$$!
         trap 'kill $$TAILSCALED 2>/dev/null' TERM INT
         until [ -S /var/run/tailscale/tailscaled.sock ]; do sleep 0.5; done
-        tailscale up --login-server="$$TS_LOGIN_SERVER" --hostname="$$TS_INSTANCE" \
-                     --advertise-tags=tag:svc --accept-dns=true --timeout=0 \
-                     $${TS_AUTHKEY:+--authkey="$$TS_AUTHKEY"}
+        # A tagged preauth key already carries tag:svc, and Headscale 0.29 REJECTS a node
+        # that also requests it ("requested tags [tag:svc] are invalid or not permitted",
+        # klaus 2026-11-12). Only the interactive login asks for the tag.
+        if [ -n "$$TS_AUTHKEY" ]; then
+          tailscale up --login-server="$$TS_LOGIN_SERVER" --hostname="$$TS_INSTANCE" \
+                       --accept-dns=true --timeout=0 --authkey="$$TS_AUTHKEY"
+        else
+          tailscale up --login-server="$$TS_LOGIN_SERVER" --hostname="$$TS_INSTANCE" \
+                       --advertise-tags=tag:svc --accept-dns=true --timeout=0
+        fi
         echo "boot: tailscale up done — node $$TS_INSTANCE is on the tailnet"
         wait $$TAILSCALED
     healthcheck:
