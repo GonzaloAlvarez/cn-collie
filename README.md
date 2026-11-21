@@ -227,6 +227,12 @@ Herdr's own state is Herdr's.
   the mount, `fixdocker` (gear) to restart Docker Desktop, then recreate `collie` at once.
 - **Renamed the instance.** The old node stays in Headscale and the old Consul service deregisters by
   itself after two minutes; delete the node by hand.
+- **`containers : down` and `docker ps -a` shows no `cn-collie-*` at all, but the three volumes exist.** Something
+  removed the containers host-wide — on 2026-11-18 a cleanup in another project ran `docker stop $(docker ps -q)`
+  followed by `docker container prune -f`, which also took cn-socksnode and cn-obsnotes with it. `./collie.sh
+  <instance>` restores the stack as it was: `ts_state` keeps the node (no new login), `collie_data` keeps the
+  pairings, and the `updater` runs its daily check on start. Clean up by compose project, never globally, on a
+  Mac that hosts these stacks.
 - **After a Docker Desktop restart the URL answers but Collie is "down" in Consul.** Give the watchdog
   ~30 s: it recreates `collie` and `consul-register` once the sidecar has a new netns.
 - **`[surface] could not register as a hook target … EROFS` (or `EACCES`) in the bridge log.** Expected. Collie
