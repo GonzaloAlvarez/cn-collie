@@ -2,7 +2,9 @@
 
 [Collie](https://colliepwa.dev) — the phone PWA for [Herdr](https://herdr.dev) — running on an
 operator Mac as a **tailnet-only** Docker stack. `https://<instance>.lab.gn.al` (today:
-`https://workherdr.lab.gn.al` on the work Mac, `https://klausherdr.lab.gn.al` on klaus) reaches
+`https://workherdr.lab.gn.al` on the work Mac; a second instance, `klausherdr` on klaus, ran from
+2026-11-11 until it was removed on 2026-12-12 in favour of
+[cn-opencode](https://github.com/GonzaloAlvarez/cn-opencode)) reaches
 the Herdr session on that Mac from a phone on the tailnet;
 nothing exists on the LAN side, nothing is published on the Mac, and Collie's own device pairing is
 the credential. One command brings it up:
@@ -141,6 +143,7 @@ A thoth-managed Mac already has this repo at `~/dev/cloudnet/cn-collie`.
 | Pin or roll back Collie | `./collie.sh --update --to <version>` — the previous image is kept after every update, so the last version is an instant rollback |
 | Stop everything | `./collie.sh --down` — stops the containers and the relay; keeps `ts_state` (no new login) and `collie_data` (pairings) |
 | Forget the identity | `docker compose -p cn-collie down -v`, then delete the stale node on the VPS (`headscale nodes list` / `headscale nodes delete -i <id>`) |
+| Remove an instance completely | On that Mac, after checking `INSTANCE` in `.env` (every instance shares the project name and the launchd label): `./collie.sh --down`; `docker volume rm cn-collie_ts_state cn-collie_herdr_sock cn-collie_collie_data` (identity and pairings, one-way); `docker image rm` every `cn-collie:*` tag and the untagged `docker:cli` layers its containers used, by name or id, never a prune; delete `.env` and `.state/`. On the VPS: the Consul service leaves by itself after two minutes; delete the node (`headscale nodes delete -i <id>`). Done for `klausherdr` on 2026-12-12 |
 | After a Mac reboot | Docker Desktop restarts the containers (`unless-stopped`) and launchd restarts the relay; the watchdog recreates `collie`/`consul-register` if the sidecar came back under a new netns |
 | Mac asleep | the node drops off; Consul marks the check critical and deregisters it after two minutes, so the Glance list shrinks; on wake the loop re-registers within 60 s |
 
@@ -229,14 +232,16 @@ Herdr's own state is Herdr's.
   itself after two minutes; delete the node by hand.
 - **The instance is gone from the *Herdr sessions* widget and its URL does not answer after the Mac
   rebooted.** `docker ps` on that Mac says `Cannot connect to the Docker daemon`: Docker Desktop is not
-  running. On klaus it does not start at login (`AutoStart: false` in Docker Desktop's settings), so a
-  reboot leaves the stack down until someone opens it — on 2026-12-11 `klausherdr` had been away for six
-  days after the reboot of 2026-12-05, while Herdr and the launchd relay were fine. `open -g -a Docker`
+  running. It does not start at login unless told to (`AutoStart: false` is Docker Desktop's default), so a
+  reboot leaves the stack down until someone opens it — on 2026-12-11 the former `klausherdr` instance had
+  been away for six days after klaus's reboot of 2026-12-05, while Herdr and the launchd relay were fine. `open -g -a Docker`
   (works over ssh) is the whole fix: the six containers return by their restart policy, the node keeps
   its identity in `ts_state`, `./collie.sh --status` shows `consul : passing` within about two minutes
   and the widget lists the instance again; paired devices stay paired. For the first seconds the URL
-  answers 404 until `traefik-lab` has the route. Making Docker Desktop start at login closes the gap,
-  at the price of its VM competing with the local LLM server for klaus's memory.
+  answers 404 until `traefik-lab` has the route. Making Docker Desktop start at login closes the gap
+  (on klaus, at the price of its VM competing with the local LLM server for memory): set `AutoStart` in
+  its settings, or install a `RunAtLoad` launchd agent that runs `open -g -a Docker`, as `cn-opencode`'s
+  entry script does.
 - **`containers : down` and `docker ps -a` shows no `cn-collie-*` at all, but the three volumes exist.** Something
   removed the containers host-wide — on 2026-11-18 a cleanup in another project ran `docker stop $(docker ps -q)`
   followed by `docker container prune -f`, which also took cn-socksnode and cn-obsnotes with it. `./collie.sh
