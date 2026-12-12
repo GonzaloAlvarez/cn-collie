@@ -227,6 +227,16 @@ Herdr's own state is Herdr's.
   the mount, `fixdocker` (gear) to restart Docker Desktop, then recreate `collie` at once.
 - **Renamed the instance.** The old node stays in Headscale and the old Consul service deregisters by
   itself after two minutes; delete the node by hand.
+- **The instance is gone from the *Herdr sessions* widget and its URL does not answer after the Mac
+  rebooted.** `docker ps` on that Mac says `Cannot connect to the Docker daemon`: Docker Desktop is not
+  running. On klaus it does not start at login (`AutoStart: false` in Docker Desktop's settings), so a
+  reboot leaves the stack down until someone opens it — on 2026-12-11 `klausherdr` had been away for six
+  days after the reboot of 2026-12-05, while Herdr and the launchd relay were fine. `open -g -a Docker`
+  (works over ssh) is the whole fix: the six containers return by their restart policy, the node keeps
+  its identity in `ts_state`, `./collie.sh --status` shows `consul : passing` within about two minutes
+  and the widget lists the instance again; paired devices stay paired. For the first seconds the URL
+  answers 404 until `traefik-lab` has the route. Making Docker Desktop start at login closes the gap,
+  at the price of its VM competing with the local LLM server for klaus's memory.
 - **`containers : down` and `docker ps -a` shows no `cn-collie-*` at all, but the three volumes exist.** Something
   removed the containers host-wide — on 2026-11-18 a cleanup in another project ran `docker stop $(docker ps -q)`
   followed by `docker container prune -f`, which also took cn-socksnode and cn-obsnotes with it. `./collie.sh
